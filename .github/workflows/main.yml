@@ -1,0 +1,277 @@
+name: AdsBrowser Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Runner OS
+        required: true
+        default: windows
+        type: choice
+        options:
+          - windows
+          - linux
+
+permissions:
+  contents: read
+
+env:
+  RDP_USER: CloudUser
+  RDP_PASSWORD: CloudRDP2026!#
+  APP_PORT: "8008"
+
+jobs:
+
+  # ==========================================
+  # WINDOWS RUNNER
+  # ==========================================
+
+  windows:
+    if: ${{ inputs.os == 'windows' }}
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+
+      - name: Checkout private AdsBrowser repository
+        uses: actions/checkout@v4
+        with:
+          repository: AliMurtazaAMJ/AdsBrowser
+          token: ${{ secrets.CODE_REPO_READ_TOKEN }}
+          ref: ${{ github.repository == 'AliMurtazaAMJ/AdsBrowser' && github.sha || 'main' }}
+          path: source
+          persist-credentials: false
+
+      - name: Install Tailscale
+        run: |
+          $installer = "$env:TEMP\tailscale-setup.exe"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" -OutFile $installer
+          Start-Process -FilePath $installer -ArgumentList "/S" -Wait
+
+      - name: Connect Tailscale
+        shell: cmd
+        run: |
+          "C:\Program Files\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }}
+
+      - name: Enable RDP
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+      - name: Create CloudUser
+        run: |
+          $password = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          New-LocalUser -Name $env:RDP_USER -Password $password -Description "RDP Admin User" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Administrators" -Member $env:RDP_USER -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER -ErrorAction SilentlyContinue
+
+      - name: Install Python
+        run: |
+          $py = "$env:TEMP\python-3.13.17-amd64.exe"
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.13.17/python-3.13.17-amd64.exe" -OutFile $py
+          Start-Process -FilePath $py -ArgumentList "/quiet InstallAllUsers=1 PrependPath=1 Include_test=0 Include_launcher=1" -Wait
+          $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User")
+          $python = (Get-Command python).Source
+          [IO.File]::WriteAllText("$env:TEMP\python-exe.txt", $python)
+          & $python --version
+
+      - name: Install Python dependencies
+        run: |
+          $python = (Get-Content "$env:TEMP\python-exe.txt" -Raw).Trim()
+          & $python -m pip install --upgrade pip
+          & $python -m pip install -r "${{ github.workspace }}\source\requirements.txt"
+
+      - name: Deploy app
+        run: |
+          New-Item -ItemType Directory -Force -Path "C:\adsbrowser-runner" | Out-Null
+
+          Get-ChildItem -Force "${{ github.workspace }}\source" |
+            Where-Object { $_.Name -notin @('.git', 'AdsBrowser-font-backups') } |
+            Copy-Item -Destination "C:\adsbrowser-runner" -Recurse -Force
+
+          $state = "C:\adsbrowser-runner\adsbrowser\state"
+          Remove-Item -Recurse -Force $state -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "$state\automations", "$state\automation_campaigns" | Out-Null
+          $sourceState = "${{ github.workspace }}\source\adsbrowser\state"
+          Get-ChildItem -Path "$sourceState\automations" -Filter "*.json" -File -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$state\automations" -Force
+          Get-ChildItem -Path "$sourceState\automation_campaigns" -Filter "*.json" -File -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$state\automation_campaigns" -Force
+
+      - name: Configure visible RDP console
+        run: |
+          $appDir = "C:\adsbrowser-runner"
+          $python = (Get-Content "$env:TEMP\python-exe.txt" -Raw).Trim()
+          $account = "$env:COMPUTERNAME\$($env:RDP_USER)"
+          & icacls.exe $appDir /grant "${account}:(OI)(CI)M" /T /Q | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Could not grant AdsBrowser directory access" }
+          $action = New-ScheduledTaskAction -Execute $python -Argument "main.py --host 0.0.0.0 --port ${{ env.APP_PORT }}" -WorkingDirectory $appDir
+          $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+          $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Highest
+          $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+          Register-ScheduledTask -TaskName "AdsBrowser" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+          $shell = New-Object -ComObject WScript.Shell
+          $shortcut = $shell.CreateShortcut("$env:PUBLIC\Desktop\AdsBrowser.lnk")
+          $shortcut.TargetPath = $python
+          $shortcut.Arguments = "main.py --host 0.0.0.0 --port ${{ env.APP_PORT }}"
+          $shortcut.WorkingDirectory = $appDir
+          $shortcut.Description = "Start AdsBrowser in the RDP terminal"
+          $shortcut.Save()
+
+      - name: Open server port
+        run: |
+          if (-not (Get-NetFirewallRule -DisplayName "AdsBrowser Runner ${{ env.APP_PORT }}" -ErrorAction SilentlyContinue)) {
+            New-NetFirewallRule -DisplayName "AdsBrowser Runner ${{ env.APP_PORT }}" -Direction Inbound -Protocol TCP -LocalPort ${{ env.APP_PORT }} -Action Allow | Out-Null
+          }
+
+      - name: Keep RDP runner alive
+        run: |
+          $ip = & "C:\Program Files\Tailscale\tailscale.exe" ip -4
+          Write-Host "RDP IP: $ip"
+          Write-Host "Username: $env:RDP_USER"
+          Write-Host "Web UI: http://${ip}:${{ env.APP_PORT }}"
+          Write-Host "AdsBrowser opens in the RDP session at logon. Use the desktop shortcut to start it again."
+          Write-Host "Closing the AdsBrowser terminal leaves RDP and this job running."
+          Start-Sleep -Seconds 19800
+
+  linux:
+    if: ${{ inputs.os == 'linux' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+
+      - name: Checkout private AdsBrowser repository
+        uses: actions/checkout@v4
+        with:
+          repository: AliMurtazaAMJ/AdsBrowser
+          token: ${{ secrets.CODE_REPO_READ_TOKEN }}
+          ref: ${{ github.repository == 'AliMurtazaAMJ/AdsBrowser' && github.sha || 'main' }}
+          path: source
+          persist-credentials: false
+
+      - name: Install Tailscale
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscale up --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}"
+
+      - name: Install desktop and RDP
+        run: |
+          sudo apt-get update
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            curl \
+            python3 \
+            python3-pip \
+            python3-venv \
+            xauth \
+            xfce4 \
+            xfce4-goodies \
+            xfce4-terminal \
+            xorgxrdp \
+            xrdp \
+            xvfb \
+            x11-utils
+
+          sudo adduser xrdp ssl-cert || true
+
+          sudo systemctl enable --now xrdp
+          sudo systemctl status --no-pager xrdp
+
+      - name: Create CloudUser
+        run: |
+          if ! id -u "$RDP_USER" >/dev/null 2>&1; then
+            sudo useradd -m -U -s /bin/bash "$RDP_USER"
+          fi
+
+          echo "$RDP_USER:$RDP_PASSWORD" | sudo chpasswd
+
+          echo "$RDP_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee "/etc/sudoers.d/90-$RDP_USER" >/dev/null
+
+          sudo chmod 440 "/etc/sudoers.d/90-$RDP_USER"
+
+          echo "startxfce4" | sudo tee "/home/$RDP_USER/.xsession" >/dev/null
+
+          sudo chown "$RDP_USER:$RDP_USER" "/home/$RDP_USER/.xsession"
+          sudo -H -u "$RDP_USER" mkdir -p "/home/$RDP_USER/.config/autostart"
+          printf '%s\n' \
+            '[Desktop Entry]' \
+            'Type=Application' \
+            'Name=AdsBrowser' \
+            'Exec=xfce4-terminal --disable-server --title=AdsBrowser --working-directory=/opt/adsbrowser-runner -x /opt/adsbrowser-runner/.venv/bin/python main.py --host 0.0.0.0 --port ${{ env.APP_PORT }}' \
+            'Terminal=false' |
+            sudo -H -u "$RDP_USER" tee "/home/$RDP_USER/.config/autostart/adsbrowser-console.desktop" >/dev/null
+
+          sudo systemctl restart xrdp
+
+      - name: Open firewall ports
+        run: |
+          if sudo ufw status | grep -q "Status: active"; then
+            sudo ufw allow 3389/tcp
+            sudo ufw allow ${{ env.APP_PORT }}/tcp
+          fi
+
+      - name: Deploy app
+        run: |
+          sudo rm -rf /opt/adsbrowser-runner
+          sudo mkdir -p /opt/adsbrowser-runner
+
+          sudo rsync -a --delete \
+            --exclude='.git/' \
+            --exclude='/AdsBrowser-font-backups/' \
+            --exclude='.github/' \
+            --exclude='.venv/' \
+            --exclude='venv/' \
+            --exclude='adsbrowser/state/' \
+            --exclude='adsbrowser/kernels/' \
+            --exclude='proxies.txt' \
+            --exclude='*.har' \
+            --exclude='*.mitm' \
+            --exclude='*.tar.zst' \
+            --exclude='appsettings.json.bak' \
+            --exclude='qa_captures/' \
+            --exclude='_kernel_lab/' \
+            --exclude='kameleo-installer-extract/' \
+            --exclude='fake-hub/' \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
+            --exclude='*.db' \
+            --exclude='*.sqlite' \
+            --exclude='*.sqlite3' \
+            --exclude='.pytest_cache/' \
+            --exclude='.ruff_cache/' \
+            --exclude='.mypy_cache/' \
+            "$GITHUB_WORKSPACE/source/" /opt/adsbrowser-runner/
+
+          for source_dir in automations automation_campaigns; do
+            target_dir="/opt/adsbrowser-runner/adsbrowser/state/$source_dir"
+            sudo mkdir -p "$target_dir"
+            if [ -d "$GITHUB_WORKSPACE/source/adsbrowser/state/$source_dir" ]; then
+              find "$GITHUB_WORKSPACE/source/adsbrowser/state/$source_dir" \
+                -maxdepth 1 -type f -name '*.json' \
+                -exec sudo cp {} "$target_dir/" \;
+            fi
+          done
+
+          sudo chown -R "$RDP_USER:$RDP_USER" /opt/adsbrowser-runner
+
+      - name: Install Python dependencies
+        run: |
+          sudo -H -u "$RDP_USER" python3 -m venv /opt/adsbrowser-runner/.venv
+
+          sudo -H -u "$RDP_USER" /opt/adsbrowser-runner/.venv/bin/python -m pip install --upgrade pip
+
+          sudo -H -u "$RDP_USER" /opt/adsbrowser-runner/.venv/bin/python -m pip install -r /opt/adsbrowser-runner/requirements.txt
+
+          sudo /opt/adsbrowser-runner/.venv/bin/python -m playwright install-deps chromium
+
+      - name: Keep RDP runner alive
+        run: |
+          IP="$(sudo tailscale ip -4 | head -n 1)"
+          echo "RDP IP: $IP"
+          echo "RDP Port: 3389"
+          echo "Username: $RDP_USER"
+          echo "Web UI: http://$IP:${{ env.APP_PORT }}"
+          echo "AdsBrowser opens in the RDP terminal at login."
+          echo "Closing the terminal leaves RDP and this job running."
+          sleep 19800
